@@ -6,14 +6,20 @@ import com.example.game.model.GameCatalog
 import com.example.game.model.GraphicsQuality
 import com.example.game.model.ItemId
 import com.example.game.model.formatRupiah
+import com.example.game.rare.ChestRewardOutcome
+import com.example.game.rare.MysteryChestEngine
+import com.example.game.rare.RareItemId
 import com.example.game.revenge.DuelOutcome
 import com.example.game.revenge.DuelResult
 import com.example.game.revenge.RevengeCatalog
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.Calendar
 
 class GameRepository(private val dao: GameDao) {
+  private val economyMutex = Mutex()
   val profileFlow: Flow<PlayerProfileEntity> = dao.observeProfile().map { it ?: PlayerProfileEntity() }
   val ownedItemsFlow: Flow<List<OwnedItemEntity>> = dao.observeOwnedItems()
   val unlockedFlow: Flow<Set<String>> = dao.observeUnlocked().map { list -> list.map { it.key }.toSet() }
@@ -21,6 +27,8 @@ class GameRepository(private val dao: GameDao) {
   val historyFlow: Flow<List<MatchHistoryEntity>> = dao.observeMatchHistory()
   val dailyProgressFlow: Flow<Map<String, DailyProgressEntity>> =
     dao.observeDailyProgress().map { list -> list.associateBy { it.challengeId } }
+  val ownedRareItemsFlow: Flow<List<OwnedRareItemEntity>> = dao.observeOwnedRareItems()
+  val chestLogsFlow: Flow<List<ChestLogEntity>> = dao.observeChestLogs()
 
   suspend fun ensureSeeded() {
     val existing = dao.getProfile()
@@ -51,6 +59,13 @@ class GameRepository(private val dao: GameDao) {
       .sortedBy { it.equippedOrder }
       .take(profile.maxInventorySlots)
       .mapNotNull { runCatching { ItemId.valueOf(it.itemId) }.getOrNull() }
+  }
+
+  suspend fun getActiveRareSkill(): RareItemId? {
+    val profile = getCurrentProfile()
+    val rareId = RareItemId.fromNameOrNull(profile.activeRareSkillId) ?: return null
+    val owned = dao.getOwnedRareItem(rareId.name)
+    return if (owned?.unlocked == true) rareId else null
   }
 
   suspend fun getGrudgeMap(): Map<String, Int> =
@@ -167,6 +182,7 @@ class GameRepository(private val dao: GameDao) {
       bestWallet = maxOf(profile.bestWallet, result.walletEarned),
       bossesDefeated = profile.bossesDefeated + (if (result.bossDefeated) 1 else 0),
       doubleKoCount = profile.doubleKoCount + (if (result.doubleKoTriggered) 1 else 0),
+      totalRareSkillsUsed = profile.totalRareSkillsUsed + result.rareSkillsUsed.coerceAtLeast(0),
     )
     dao.upsertProfile(updated)
 
@@ -247,8 +263,9 @@ class GameRepository(private val dao: GameDao) {
       }
     }
 
-    // Auto-check achievements
+    // Auto-check achievements & secret rare items
     checkAndUnlockAchievements(updated)
+    checkAndUnlockSecretItems(updated)
     return deposited
   }
 
@@ -382,6 +399,126 @@ class GameRepository(private val dao: GameDao) {
     }
     dao.upsertProfile(updated)
     return Result.success(if (!unlocked) "$label terbuka & dipakai!" else "$label dipakai!")
+  }
+
+  suspend fun buyRareItem(itemId: RareItemId): Result<String> = economyMutex.withLock {
+    if (itemId.isSecret) {
+      return Result.failure(IllegalStateException("Item rahasia tidak dijual di toko!"))
+    }
+    val profile = getCurrentProfile()
+    val existing = dao.getOwnedRareItem(itemId.name)
+    if (existing?.unlocked == true) {
+      return Result.failure(IllegalStateException("${itemId.title} sudah kamu miliki!"))
+    }
+    if (profile.bankBalance < itemId.price) {
+      return Result.failure(IllegalStateException("Saldo Bank belum cukup! Butuh ${formatRupiah(itemId.price)}"))
+    }
+    val updated = profile.copy(
+      bankBalance = profile.bankBalance - itemId.price,
+      totalRareSpent = profile.totalRareSpent + itemId.price,
+      activeRareSkillId = profile.activeRareSkillId.ifBlank { itemId.name },
+    )
+    dao.upsertProfile(updated)
+    dao.upsertOwnedRareItem(
+      OwnedRareItemEntity(
+        itemId = itemId.name,
+        unlocked = true,
+        purchaseCount = (existing?.purchaseCount ?: 0) + 1,
+        acquiredVia = "SHOP",
+      ),
+    )
+    checkAndUnlockSecretItems(updated)
+    return Result.success("${itemId.title} berhasil dibeli!")
+  }
+
+  suspend fun equipRareItem(itemId: RareItemId): Result<String> = economyMutex.withLock {
+    val profile = getCurrentProfile()
+    val owned = dao.getOwnedRareItem(itemId.name)
+    if (owned?.unlocked != true) {
+      return Result.failure(IllegalStateException("Belum dimiliki! Beli atau buka Mystery Chest."))
+    }
+    val nextId = if (profile.activeRareSkillId == itemId.name) "" else itemId.name
+    dao.upsertProfile(profile.copy(activeRareSkillId = nextId))
+    return Result.success(
+      if (nextId.isEmpty()) "${itemId.title} dilepas dari slot skill" else "${itemId.title} dipasang sebagai skill utama!",
+    )
+  }
+
+  suspend fun openMysteryChest(rng: kotlin.random.Random = kotlin.random.Random.Default): Result<ChestRewardOutcome> =
+    economyMutex.withLock {
+      val profile = getCurrentProfile()
+      if (profile.bankBalance < MysteryChestEngine.CHEST_PRICE) {
+        return Result.failure(
+          IllegalStateException("Saldo Bank belum cukup! Butuh ${formatRupiah(MysteryChestEngine.CHEST_PRICE)}"),
+        )
+      }
+      val ownedRareSet = dao.getOwnedRareItems().filter { it.unlocked }.map { it.itemId }.toSet()
+      val outcome = MysteryChestEngine.roll(ownedRareSet, rng)
+
+      val nextBalance = (profile.bankBalance - MysteryChestEngine.CHEST_PRICE + outcome.coinRebate)
+        .coerceAtLeast(0L)
+      var nextActiveRare = profile.activeRareSkillId
+
+      if (outcome.rareItem != null && !outcome.isDuplicate) {
+        dao.upsertOwnedRareItem(
+          OwnedRareItemEntity(
+            itemId = outcome.rareItem.name,
+            unlocked = true,
+            purchaseCount = 1,
+            acquiredVia = "CHEST",
+          ),
+        )
+        if (nextActiveRare.isBlank()) {
+          nextActiveRare = outcome.rareItem.name
+        }
+      } else if (outcome.standardItemName != null) {
+        val prevStd = dao.getOwnedItems().firstOrNull { it.itemId == outcome.standardItemName }
+        dao.upsertOwnedItem(
+          OwnedItemEntity(
+            itemId = outcome.standardItemName,
+            count = (prevStd?.count ?: 0) + 1,
+            equippedOrder = prevStd?.equippedOrder ?: -1,
+          ),
+        )
+      }
+
+      val updatedProfile = profile.copy(
+        bankBalance = nextBalance,
+        totalChestsOpened = profile.totalChestsOpened + 1,
+        totalRareSpent = profile.totalRareSpent + MysteryChestEngine.CHEST_PRICE,
+        activeRareSkillId = nextActiveRare,
+      )
+      dao.upsertProfile(updatedProfile)
+      dao.insertChestLog(
+        ChestLogEntity(
+          rarityName = outcome.rarity.name,
+          rewardTitle = outcome.summaryTitle,
+          isDuplicate = outcome.isDuplicate,
+          coinRebate = outcome.coinRebate,
+        ),
+      )
+      checkAndUnlockSecretItems(updatedProfile)
+      return Result.success(outcome)
+    }
+
+  suspend fun checkAndUnlockSecretItems(profile: PlayerProfileEntity): RareItemId? {
+    val ownedRare = dao.getOwnedRareItems().filter { it.unlocked }.map { it.itemId }.toSet()
+    val secret = RareItemId.SENDAL_SULTAN_ABADI
+    if (secret.name in ownedRare) return null
+    val hasComboItems = RareItemId.SENDAL_EMAK.name in ownedRare && RareItemId.KARPET_SULTAN.name in ownedRare
+    val hasFeat = profile.totalKills >= 10 || profile.doubleKoCount >= 1
+    if (hasComboItems && hasFeat) {
+      dao.upsertOwnedRareItem(
+        OwnedRareItemEntity(
+          itemId = secret.name,
+          unlocked = true,
+          purchaseCount = 0,
+          acquiredVia = "SECRET",
+        ),
+      )
+      return secret
+    }
+    return null
   }
 
   companion object {

@@ -73,6 +73,7 @@ import com.example.game.revenge.DuelFighterSnapshot
 import com.example.ui.components.ModernBoostButton
 import com.example.ui.components.ModernItemSlotButton
 import com.example.ui.components.ModernJoystick
+import com.example.ui.components.RareSkillHudButton
 import com.example.ui.render.ArenaCanvas
 import com.example.ui.render.MinimapCanvas
 import com.example.ui.theme.ArcadeNavyCard
@@ -102,6 +103,7 @@ fun ArenaScreen(
   onSteer: (Float?) -> Unit,
   onBoost: (Boolean) -> Unit,
   onUseItem: (ItemId) -> Unit,
+  onUseRareSkill: () -> Unit = {},
   onAcceptDuel: () -> Unit,
   onSkipDuel: () -> Unit,
   onPauseToggle: () -> Unit,
@@ -173,7 +175,7 @@ fun ArenaScreen(
       .focusRequester(focusRequester)
       .focusable()
       .onPreviewKeyEvent { ev ->
-        val isActionKey = ev.key in setOf(Key.One, Key.Two, Key.Three, Key.Four, Key.Escape, Key.P)
+        val isActionKey = ev.key in setOf(Key.One, Key.Two, Key.Three, Key.Four, Key.R, Key.Escape, Key.P)
         val isHandled = ev.key in gameMovementKeys || isActionKey
         if (!isHandled) return@onPreviewKeyEvent false
         when (ev.type) {
@@ -187,6 +189,7 @@ fun ArenaScreen(
               Key.Two -> inv.getOrNull(1)?.let(onUseItem)
               Key.Three -> inv.getOrNull(2)?.let(onUseItem)
               Key.Four -> inv.getOrNull(3)?.let(onUseItem)
+              Key.R -> onUseRareSkill()
               Key.Escape, Key.P -> if (pendingDuelOffer == null && doubleKoOverlay == null && matchResult == null) onPauseToggle()
             }
             true
@@ -260,6 +263,15 @@ fun ArenaScreen(
               style = MaterialTheme.typography.labelSmall,
               color = TextPrimary,
             )
+            if (hud.playerReversed || hud.playerFrozen || hud.playerDancing) {
+              Spacer(modifier = Modifier.height(2.dp))
+              val statusTxt = when {
+                hud.playerFrozen -> "BEKU! CUKUP!"
+                hud.playerReversed -> "KONTROL TERBALIK!"
+                else -> "ASIK JOGET!"
+              }
+              Text(statusTxt, style = MaterialTheme.typography.labelSmall, color = Color(0xFFFB7185))
+            }
             if (hud.mode == GameMode.TEAM_BATTLE) {
               Spacer(modifier = Modifier.height(4.dp))
               Text(
@@ -410,11 +422,27 @@ fun ArenaScreen(
             }
           }
 
-          ModernBoostButton(
-            boostEnergy = hud.boostEnergy,
-            onBoostChange = onBoost,
-            buttonSize = if (isLandscape) 76.dp else 82.dp,
-          )
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            hud.equippedRareSkill?.let { rare ->
+              RareSkillHudButton(
+                item = rare,
+                cooldownSec = hud.rareSkillCooldown,
+                activeSec = hud.rareSkillActiveSec,
+                reviveArmed = hud.reviveCardArmed,
+                reviveUsed = hud.reviveCardUsed,
+                buttonSize = if (isLandscape) 60.dp else 64.dp,
+                onActivate = onUseRareSkill,
+              )
+            }
+            ModernBoostButton(
+              boostEnergy = hud.boostEnergy,
+              onBoostChange = onBoost,
+              buttonSize = if (isLandscape) 76.dp else 82.dp,
+            )
+          }
         }
       }
     }

@@ -4,11 +4,13 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.audio.SoundSynthesizer
+import com.example.data.ChestLogEntity
 import com.example.data.DailyProgressEntity
 import com.example.data.GameDatabase
 import com.example.data.GameRepository
 import com.example.data.MatchHistoryEntity
 import com.example.data.OwnedItemEntity
+import com.example.data.OwnedRareItemEntity
 import com.example.data.PlayerProfileEntity
 import com.example.data.RivalRecordEntity
 import com.example.game.ai.DifficultyDirector
@@ -21,6 +23,8 @@ import com.example.game.model.GameCatalog
 import com.example.game.model.GameMode
 import com.example.game.model.GraphicsQuality
 import com.example.game.model.ItemId
+import com.example.game.rare.ChestRewardOutcome
+import com.example.game.rare.RareItemId
 import com.example.game.revenge.DoubleKoInfo
 import com.example.game.revenge.DuelFighterSnapshot
 import com.example.game.revenge.DuelResult
@@ -67,6 +71,13 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
   val dailyProgress: StateFlow<Map<String, DailyProgressEntity>> = repository.dailyProgressFlow
     .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+  val ownedRareItems: StateFlow<List<OwnedRareItemEntity>> = repository.ownedRareItemsFlow
+    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+  val chestLogs: StateFlow<List<ChestLogEntity>> = repository.chestLogsFlow
+    .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+  private val _lastChestOutcome = MutableStateFlow<ChestRewardOutcome?>(null)
+  val lastChestOutcome: StateFlow<ChestRewardOutcome?> = _lastChestOutcome.asStateFlow()
 
   private val _currentScreen = MutableStateFlow(AppScreen.MENU)
   val currentScreen: StateFlow<AppScreen> = _currentScreen.asStateFlow()
@@ -180,6 +191,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
       try {
         val currentProfile = repository.getCurrentProfile()
         val equipped = repository.getEquippedItems()
+        val activeRare = repository.getActiveRareSkill()
         val grudges = repository.getGrudgeMap()
         val skin = GameCatalog.skinById(currentProfile.activeSkinId)
         val pet = GameCatalog.petById(currentProfile.activePetId)
@@ -215,6 +227,7 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
           difficultyDirector = difficultyDirector,
           maxParticles = quality.maxParticles,
           existingGrudges = grudges,
+          playerRareSkill = activeRare,
         )
         _engine.value = newEngine
         _hudSnapshot.value = newEngine.buildHudSnapshot()
@@ -385,6 +398,13 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  fun useRareSkill() {
+    val eng = _engine.value ?: return
+    if (eng.activateRareSkill(eng.player)) {
+      _hudSnapshot.value = eng.buildHudSnapshot()
+    }
+  }
+
   fun togglePause() {
     val eng = _engine.value ?: return
     val next = !_isPaused.value
@@ -416,6 +436,37 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         .onSuccess { _toastMessage.tryEmit(it) }
         .onFailure { _toastMessage.tryEmit(it.message ?: "Gagal membeli item") }
     }
+  }
+
+  fun buyRareItem(item: RareItemId) {
+    viewModelScope.launch {
+      repository.buyRareItem(item)
+        .onSuccess { _toastMessage.tryEmit(it) }
+        .onFailure { _toastMessage.tryEmit(it.message ?: "Gagal membeli item langka") }
+    }
+  }
+
+  fun equipRareItem(item: RareItemId) {
+    viewModelScope.launch {
+      repository.equipRareItem(item)
+        .onSuccess { _toastMessage.tryEmit(it) }
+        .onFailure { _toastMessage.tryEmit(it.message ?: "Gagal memasang skill langka") }
+    }
+  }
+
+  fun openMysteryChest() {
+    viewModelScope.launch {
+      repository.openMysteryChest()
+        .onSuccess { out ->
+          sound.playChestReveal(out.rarity)
+          _lastChestOutcome.value = out
+        }
+        .onFailure { _toastMessage.tryEmit(it.message ?: "Gagal membuka Mystery Chest") }
+    }
+  }
+
+  fun dismissChestOutcome() {
+    _lastChestOutcome.value = null
   }
 
   fun toggleEquipItem(item: ItemId) {

@@ -26,7 +26,16 @@ import com.example.game.engine.SnakeEntity
 import com.example.game.model.ArenaEventType
 import com.example.game.model.GameCatalog
 import com.example.game.model.GraphicsQuality
+import com.example.game.rare.RareArenaObject
+import com.example.game.rare.RareHazardKind
+import com.example.game.rare.SnakeExpression
+import com.example.ui.components.drawAyamSultan
+import com.example.ui.components.drawBebekSultan
+import com.example.ui.components.drawGoldenToilet
+import com.example.ui.components.drawMagicCarpet
+import com.example.ui.components.drawSandal
 import com.example.ui.components.drawSculptedBananaPeel
+import com.example.ui.components.drawShameHelmet
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -160,6 +169,14 @@ fun ArenaCanvas(
       if (kotlin.math.abs(hz.x - camX) > cullDist + hz.radius || kotlin.math.abs(hz.y - camY) > cullDist + hz.radius) continue
       val pos = toScreen(hz.x, hz.y)
       drawHazard(hz, pos, zoom, engine.elapsedSec, notePaint)
+    }
+
+    // Draw insane rare item objects (Golden Toilet, Ayam Sultan, Homing Sandal, Waves, Beams)
+    for (ro in engine.rareObjects) {
+      if (ro.kind != RareHazardKind.REMOTE_BEAM &&
+        (kotlin.math.abs(ro.x - camX) > cullDist + ro.radius || kotlin.math.abs(ro.y - camY) > cullDist + ro.radius)
+      ) continue
+      drawRareArenaObject(ro, engine, ::toScreen, zoom, engine.elapsedSec, notePaint)
     }
 
     // Draw snakes (draw player on top for clarity!)
@@ -415,7 +432,11 @@ private fun DrawScope.drawSnake(
   quality: GraphicsQuality,
   labelPaint: Paint,
 ) {
-  val alpha = if (snake.isGhost()) 0.45f else 1f
+  val alpha = when {
+    snake.isInvisible() -> if (snake.isPlayer) 0.34f else 0.14f
+    snake.isGhost() -> 0.48f
+    else -> 1f
+  }
   val rainbowMode = snake.hasRainbow()
   val bodyColor = Color(snake.bodyHex).copy(alpha = alpha)
   val stripeColor = Color(snake.stripeHex).copy(alpha = alpha)
@@ -454,9 +475,24 @@ private fun DrawScope.drawSnake(
     drawCircle(color = segColor, radius = r, center = p)
   }
 
+  // Flying Magic Carpet beneath snake
+  if (snake.isFlyingCarpet()) {
+    val hp = toScreen(snake.headX, snake.headY)
+    rotate(Math.toDegrees(snake.angle.toDouble()).toFloat(), pivot = hp) {
+      drawMagicCarpet(hp, (snake.headRadius + 24f) * zoom)
+    }
+  }
+
   // Head
   val headPos = toScreen(snake.headX, snake.headY)
   val hr = snake.headRadius * zoom
+
+  // Bebek Sultan riding body
+  if (snake.hasDuckRide() && snake.segments.size > 3) {
+    val segIdx = minOf(3, snake.segments.lastIndex)
+    val dp = toScreen(snake.segments[segIdx].x, snake.segments[segIdx].y)
+    drawBebekSultan(Offset(dp.x, dp.y - 10f * zoom), 18f * zoom)
+  }
 
   // Rocket flame jet behind head/tail
   if (snake.hasRocket() && snake.segments.size > 1) {
@@ -644,9 +680,53 @@ private fun DrawScope.drawSnake(
     drawCircle(color = Color(0xFF67E8F9), radius = hr + 12f * zoom, center = headPos, style = Stroke(width = 3.2f))
   }
 
+  // Helm Anti Malu visual
+  if (snake.helmetBlushTimer > 0f || (snake.showShameHelmetOnDeath && !snake.alive)) {
+    drawShameHelmet(Offset(headPos.x, headPos.y - hr * 0.25f), hr * 1.15f)
+  }
+
+  // Remote Emak Freeze Ice Block
+  if (snake.freezeTimer > 0f) {
+    drawRoundRect(
+      color = Color(0xFF67E8F9).copy(alpha = 0.45f),
+      topLeft = Offset(headPos.x - hr * 1.35f, headPos.y - hr * 1.35f),
+      size = Size(hr * 2.7f, hr * 2.7f),
+      cornerRadius = CornerRadius(10f * zoom, 10f * zoom),
+    )
+    drawRoundRect(
+      color = Color(0xFFE0F2FE),
+      topLeft = Offset(headPos.x - hr * 1.35f, headPos.y - hr * 1.35f),
+      size = Size(hr * 2.7f, hr * 2.7f),
+      cornerRadius = CornerRadius(10f * zoom, 10f * zoom),
+      style = Stroke(width = 3f * zoom),
+    )
+  }
+
+  // Mic Dangdut dancing halo
+  if (snake.danceTimer > 0f) {
+    val wobble = sin(elapsed * 20f) * 8f * zoom
+    drawCircle(Color(0xFFEC4899), radius = 4.5f * zoom, center = Offset(headPos.x - hr - 8f * zoom, headPos.y - hr + wobble))
+    drawCircle(Color(0xFFFDE047), radius = 4.5f * zoom, center = Offset(headPos.x + hr + 8f * zoom, headPos.y - hr - wobble))
+  }
+
+  // Reverse control spinning arrow indicator (Sendal Emak)
+  if (snake.reverseControlTimer > 0f) {
+    rotate(elapsed * 320f, pivot = Offset(headPos.x, headPos.y - hr - 10f * zoom)) {
+      drawArc(
+        color = Color(0xFFEF4444),
+        startAngle = 0f,
+        sweepAngle = 250f,
+        useCenter = false,
+        topLeft = Offset(headPos.x - 10f * zoom, headPos.y - hr - 20f * zoom),
+        size = Size(20f * zoom, 20f * zoom),
+        style = Stroke(width = 3f * zoom, cap = StrokeCap.Round),
+      )
+    }
+  }
+
   // Name tag (offset safely above crown and dizzy stars so visuals never overlap!)
   val showCrown = snake.hasCrown || snake.hasCrownAura()
-  val showDizzy = snake.slipTimer > 0f || snake.stunTimer > 0f
+  val showDizzy = snake.slipTimer > 0f || snake.stunTimer > 0f || snake.reverseControlTimer > 0f || snake.expression == SnakeExpression.FROZEN
   val tagOffset = hr + when {
     showCrown && showDizzy -> 26f
     showCrown -> 18f
@@ -665,6 +745,129 @@ private fun DrawScope.drawSnake(
     else -> android.graphics.Color.WHITE
   }
   drawContext.canvas.nativeCanvas.drawText(tag, headPos.x, headPos.y - tagOffset, labelPaint)
+}
+
+private fun DrawScope.drawRareArenaObject(
+  ro: RareArenaObject,
+  engine: GameEngine,
+  toScreen: (Float, Float) -> Offset,
+  zoom: Float,
+  elapsed: Float,
+  paint: Paint,
+) {
+  val pos = toScreen(ro.x, ro.y)
+  val r = ro.radius * zoom
+  val lifeRatio = (ro.life / ro.maxLife).coerceIn(0f, 1f)
+  when (ro.kind) {
+    RareHazardKind.GOLDEN_TOILET -> {
+      drawCircle(
+        color = Color(0xFFFDE047).copy(alpha = 0.22f + 0.12f * sin(elapsed * 6f)),
+        radius = r * 1.4f,
+        center = pos,
+      )
+      drawGoldenToilet(pos, r * 1.05f)
+    }
+    RareHazardKind.SANDAL_SHADOW -> {
+      rotate(Math.toDegrees(ro.angle.toDouble()).toFloat(), pivot = pos) {
+        drawRoundRect(
+          color = Color(0xFF0F172A).copy(alpha = 0.55f * lifeRatio),
+          topLeft = Offset(pos.x - r * 0.45f, pos.y - r * 0.85f),
+          size = Size(r * 0.9f, r * 1.7f),
+          cornerRadius = CornerRadius(r * 0.4f, r * 0.4f),
+        )
+      }
+    }
+    RareHazardKind.SANDAL_HOMING -> {
+      rotate(Math.toDegrees(ro.angle.toDouble()).toFloat(), pivot = pos) {
+        drawSandal(pos, r * 1.15f, golden = ro.golden)
+      }
+    }
+    RareHazardKind.AYAM_SULTAN_CHICKEN -> {
+      drawCircle(Color(0xFFF97316).copy(alpha = 0.26f), radius = r * 1.45f, center = pos)
+      drawAyamSultan(pos, r * 1.25f)
+    }
+    RareHazardKind.NUCLEAR_FART_CLOUD -> {
+      drawCircle(
+        brush = Brush.radialGradient(
+          colors = listOf(
+            Color(0xFFFEF08A).copy(alpha = lifeRatio * 0.72f),
+            Color(0xFF84CC16).copy(alpha = lifeRatio * 0.55f),
+            Color(0xFF3F6212).copy(alpha = 0f),
+          ),
+          center = pos,
+          radius = r * 1.15f,
+        ),
+        radius = r * 1.15f,
+        center = pos,
+      )
+      drawCircle(
+        color = Color(0xFFA3E635).copy(alpha = lifeRatio * 0.65f),
+        radius = r,
+        center = pos,
+        style = Stroke(width = 4f * zoom),
+      )
+    }
+    RareHazardKind.ICE_WAVE -> {
+      drawCircle(
+        color = Color(0xFF38BDF8).copy(alpha = lifeRatio * 0.85f),
+        radius = r,
+        center = pos,
+        style = Stroke(width = 8f * zoom),
+      )
+      drawCircle(
+        color = Color(0xFFE0F2FE).copy(alpha = lifeRatio * 0.3f),
+        radius = r,
+        center = pos,
+      )
+    }
+    RareHazardKind.DANGDUT_WAVE -> {
+      drawCircle(
+        color = Color(0xFFEC4899).copy(alpha = lifeRatio * 0.85f),
+        radius = r,
+        center = pos,
+        style = Stroke(width = 7f * zoom),
+      )
+      drawCircle(
+        color = Color(0xFFFDE047).copy(alpha = lifeRatio * 0.65f),
+        radius = r * 0.72f,
+        center = pos,
+        style = Stroke(width = 4f * zoom),
+      )
+    }
+    RareHazardKind.DIVINE_GLOVE_WAVE -> {
+      drawCircle(
+        brush = Brush.radialGradient(
+          listOf(Color(0xFFFDE047).copy(alpha = lifeRatio * 0.65f), Color(0xFFEF4444).copy(alpha = 0f)),
+          center = pos,
+          radius = r * 1.2f,
+        ),
+        radius = r * 1.2f,
+        center = pos,
+      )
+      drawCircle(
+        color = Color(0xFFFDE047).copy(alpha = lifeRatio),
+        radius = r,
+        center = pos,
+        style = Stroke(width = 9f * zoom),
+      )
+    }
+    RareHazardKind.REMOTE_BEAM -> {
+      val owner = engine.snakes.firstOrNull { it.id == ro.ownerId } ?: return
+      val target = engine.snakes.firstOrNull { it.id == ro.targetId } ?: return
+      val p1 = toScreen(owner.headX, owner.headY)
+      val p2 = toScreen(target.headX, target.headY)
+      drawLine(
+        color = Color(0xFF67E8F9).copy(alpha = lifeRatio),
+        start = p1,
+        end = p2,
+        strokeWidth = 8f * zoom,
+        cap = StrokeCap.Round,
+      )
+      paint.textSize = 18f * zoom
+      paint.color = android.graphics.Color.CYAN
+      drawContext.canvas.nativeCanvas.drawText("CUKUP!", (p1.x + p2.x) / 2f, (p1.y + p2.y) / 2f - 12f, paint)
+    }
+  }
 }
 
 @Composable

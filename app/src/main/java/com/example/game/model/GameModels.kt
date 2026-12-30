@@ -104,11 +104,22 @@ enum class RupiahDenomination(
   }
 }
 
-enum class ItemRarity(val label: String, val badgeHex: Long) {
-  COMMON("Umum", 0xFF22C55E),
-  RARE("Langka", 0xFF38BDF8),
-  EPIC("Epik", 0xFFA855F7),
-  LEGENDARY("Legendaris", 0xFFF59E0B),
+enum class ItemRarity(
+  val label: String,
+  val badgeHex: Long,
+  val glowHex: Long = badgeHex,
+  val chestWeightTenths: Int = 0, // Tenths of a percent (sum = 1000 => 100.0%)
+  val particleCount: Int = 10,
+) {
+  COMMON("Common", 0xFF22C55E, 0xFF86EFAC, chestWeightTenths = 400, particleCount = 8),
+  RARE("Rare", 0xFF38BDF8, 0xFF7DD3FC, chestWeightTenths = 260, particleCount = 12),
+  EPIC("Epic", 0xFFA855F7, 0xFFD8B4FE, chestWeightTenths = 150, particleCount = 16),
+  LEGENDARY("Legendary", 0xFFF59E0B, 0xFFFDE047, chestWeightTenths = 95, particleCount = 22),
+  MYTHIC("Mythic", 0xFFEC4899, 0xFFF9A8D4, chestWeightTenths = 58, particleCount = 28),
+  DIVINE("Divine", 0xFF06B6D4, 0xFFFEF08A, chestWeightTenths = 29, particleCount = 34),
+  FORBIDDEN("Forbidden", 0xFFEF4444, 0xFF991B1B, chestWeightTenths = 8, particleCount = 42);
+
+  val chestChancePercent: Float get() = chestWeightTenths / 10f
 }
 
 enum class ItemId(

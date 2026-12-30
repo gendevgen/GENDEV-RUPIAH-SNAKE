@@ -7,6 +7,8 @@ import com.example.game.model.GameMode
 import com.example.game.model.ItemCombo
 import com.example.game.model.ItemId
 import com.example.game.model.RupiahDenomination
+import com.example.game.rare.RareItemId
+import com.example.game.rare.SnakeExpression
 
 data class Vec2(var x: Float = 0f, var y: Float = 0f)
 
@@ -72,18 +74,47 @@ class SnakeEntity(
   val grudgeMap: HashMap<Int, Int> = HashMap()
   var botShopTimer: Float = 8f
 
+  // Insane Rare Items & Funny Skill System state (max 1 active primary rare skill)
+  var rareSkillId: RareItemId? = null
+  var rareCooldown: Float = 0f
+  var rareActiveTimer: Float = 0f
+  var rareSkillsUsedCount: Int = 0
+  var reverseControlTimer: Float = 0f
+  var saluteTimer: Float = 0f
+  var saluteTargetX: Float = 0f
+  var saluteTargetY: Float = 0f
+  var freezeTimer: Float = 0f
+  var slowIceTimer: Float = 0f
+  var danceTimer: Float = 0f
+  var fleeGasTimer: Float = 0f
+  var fleeGasX: Float = 0f
+  var fleeGasY: Float = 0f
+  var invisibilityTimer: Float = 0f
+  var flyingCarpetTimer: Float = 0f
+  var duckRideTimer: Float = 0f
+  var helmetBlushTimer: Float = 0f
+  var showShameHelmetOnDeath: Boolean = false
+  var reviveCardArmed: Boolean = false
+  var reviveCardUsed: Boolean = false
+  var positionHistoryTimer: Float = 0f
+  val positionHistory: ArrayDeque<Vec2> = ArrayDeque(16)
+  var expression: SnakeExpression = SnakeExpression.NORMAL
+
   val headX: Float get() = if (segments.isNotEmpty()) segments[0].x else 0f
   val headY: Float get() = if (segments.isNotEmpty()) segments[0].y else 0f
   val length: Int get() = segments.size
 
-  fun isGhost(): Boolean = (activeEffects[ItemId.GHOST_MODE] ?: 0f) > 0f
+  fun isGhost(): Boolean = (activeEffects[ItemId.GHOST_MODE] ?: 0f) > 0f || invisibilityTimer > 0f || flyingCarpetTimer > 0f
+  fun isFlyingCarpet(): Boolean = flyingCarpetTimer > 0f
+  fun isInvisible(): Boolean = invisibilityTimer > 0f
+  fun hasDuckRide(): Boolean = duckRideTimer > 0f
   fun hasMagnet(): Boolean = (activeEffects[ItemId.RUPIAH_MAGNET] ?: 0f) > 0f
   fun hasCrownAura(): Boolean = (activeEffects[ItemId.KING_CROWN] ?: 0f) > 0f
   fun hasRocket(): Boolean = (activeEffects[ItemId.BUTT_ROCKET] ?: 0f) > 0f
   fun hasRainbow(): Boolean = (activeEffects[ItemId.RAINBOW_LIGHTNING] ?: 0f) > 0f
   fun hasSpring(): Boolean = (activeEffects[ItemId.SHOCK_SPRING] ?: 0f) > 0f
   fun hasDragonBreath(): Boolean = (activeEffects[ItemId.DRAGON_BREATH] ?: 0f) > 0f
-  fun hasBubbleShield(): Boolean = shieldCharges > 0 || (activeEffects[ItemId.BUBBLE_SHIELD] ?: 0f) > 0f
+  fun hasBubbleShield(): Boolean = shieldCharges > 0 || (activeEffects[ItemId.BUBBLE_SHIELD] ?: 0f) > 0f || helmetBlushTimer > 0f
 }
 
 class RupiahFood(
@@ -195,6 +226,21 @@ enum class SoundEventType {
   SHIELD_BREAK,
   PUNCH,
   TREASURE,
+  RARE_TOILET,
+  RARE_CHICKEN,
+  RARE_SANDAL,
+  RARE_ROYAL,
+  RARE_NUKE_FART,
+  RARE_DUCK,
+  RARE_GOD_GLOVE,
+  RARE_CARPET,
+  RARE_REMOTE,
+  RARE_HELMET,
+  RARE_ICE,
+  RARE_TUYUL,
+  RARE_DANGDUT,
+  RARE_REWIND,
+  RARE_REVIVE,
 }
 
 data class MatchResult(
@@ -216,6 +262,8 @@ data class MatchResult(
   val replaySummary: List<ReplayFrame>,
   val killerSnapshot: com.example.game.revenge.DuelFighterSnapshot? = null,
   val doubleKoTriggered: Boolean = false,
+  val rareSkillsUsed: Int = 0,
+  val usedShameHelmet: Boolean = false,
 )
 
 data class HudSnapshot(
@@ -248,4 +296,13 @@ data class HudSnapshot(
   val arenaRadius: Float,
   val difficultyLabel: String,
   val aiTierDistribution: String,
+  // Rare Skill HUD snapshot
+  val equippedRareSkill: RareItemId? = null,
+  val rareSkillCooldown: Float = 0f,
+  val rareSkillActiveSec: Float = 0f,
+  val reviveCardArmed: Boolean = false,
+  val reviveCardUsed: Boolean = false,
+  val playerReversed: Boolean = false,
+  val playerFrozen: Boolean = false,
+  val playerDancing: Boolean = false,
 )

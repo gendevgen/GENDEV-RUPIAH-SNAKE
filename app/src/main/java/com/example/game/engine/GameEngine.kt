@@ -14,6 +14,9 @@ import com.example.game.model.PetCompanion
 import com.example.game.model.RupiahDenomination
 import com.example.game.model.SnakeSkin
 import com.example.game.model.formatRupiah
+import com.example.game.rare.RareArenaObject
+import com.example.game.rare.RareItemId
+import com.example.game.rare.RareSkillProcessor
 import com.example.game.revenge.DoubleKoInfo
 import com.example.game.revenge.DuelFighterSnapshot
 import kotlin.math.PI
@@ -42,6 +45,7 @@ class GameEngine(
   private val maxParticles: Int = 100,
   private val rng: Random = Random.Default,
   private val existingGrudges: Map<String, Int> = emptyMap(),
+  private val playerRareSkill: RareItemId? = null,
 ) {
   companion object {
     const val FIXED_DT = 1f / 60f
@@ -80,7 +84,24 @@ class GameEngine(
   val replayFrames = ArrayList<ReplayFrame>(90)
   val defeatedRivals = ArrayList<String>(16)
   val soundQueue = ArrayList<SoundEvent>(16)
+  val rareObjects = ArrayList<RareArenaObject>(24)
+  private var nextRareObjId = 1
   var activeEvent: ArenaEventState? = null
+
+  private val rareHost = object : RareSkillProcessor.Host {
+    override val arenaRadius: Float get() = this@GameEngine.arenaRadius
+    override val snakes: List<SnakeEntity> get() = this@GameEngine.snakes
+    override val rareObjects: MutableList<RareArenaObject> get() = this@GameEngine.rareObjects
+    override fun nextRareObjectId(): Int = nextRareObjId++
+    override fun burstParticles(x: Float, y: Float, colorHex: Long, count: Int) =
+      this@GameEngine.burstParticles(x, y, colorHex, count)
+    override fun showFloatingText(x: Float, y: Float, text: String, colorHex: Long, scale: Float) =
+      this@GameEngine.showFloatingText(x, y, text, colorHex, scale)
+    override fun showBanner(message: String) = this@GameEngine.showBanner(message)
+    override fun addSound(event: SoundEvent) { soundQueue.add(event) }
+    override fun popBubbleShield(snake: SnakeEntity, hitX: Float, hitY: Float) =
+      this@GameEngine.popBubbleShield(snake, hitX, hitY)
+  }
 
   val particlePool = ObjectPool(
     capacity = 180,
@@ -137,6 +158,13 @@ class GameEngine(
       petId = playerPet.id,
     )
     p.inventory.addAll(startingLoadout.take(4))
+    p.rareSkillId = playerRareSkill
+    if (playerRareSkill == RareItemId.KARTU_BEBAS_MATI) {
+      p.reviveCardArmed = true
+      p.reviveCardUsed = false
+    } else if (playerRareSkill == RareItemId.HELM_ANTI_MALU) {
+      p.showShameHelmetOnDeath = true
+    }
     p.baseSpeed = 178f
     placeSnake(p, 0f, 0f, 0f, mode.startLength)
     p.invulnerableTimer = 2.6f
@@ -164,6 +192,7 @@ class GameEngine(
       boss.baseSpeed = 165f
       boss.wallet = selectedBoss.bounty
       boss.inventory.addAll(listOf(ItemId.DRAGON_BREATH, ItemId.BLACK_HOLE, ItemId.KING_CROWN))
+      boss.rareSkillId = RareItemId.SARUNG_TINJU_DEWA
       val angle = rng.nextFloat() * 2f * PI.toFloat()
       placeSnake(boss, cos(angle) * 620f, sin(angle) * 620f, angle + PI.toFloat(), selectedBoss.startLength)
       bossMaxLengthRef = boss.length
@@ -214,6 +243,10 @@ class GameEngine(
         bot.inventory.add(ItemId.entries[rng.nextInt(ItemId.entries.size)])
       } else if (rng.nextFloat() < 0.55f) {
         bot.inventory.add(ItemId.entries[rng.nextInt(8)])
+      }
+      val tierRarePool = RareItemId.forTierPool(tier)
+      if (tierRarePool.isNotEmpty() && (mode == GameMode.CHAOS || rng.nextFloat() < 0.42f)) {
+        bot.rareSkillId = tierRarePool[rng.nextInt(tierRarePool.size)]
       }
       existingGrudges[name]?.let { score ->
         if (score > 0) bot.grudgeMap[player.id] = score
@@ -369,6 +402,9 @@ class GameEngine(
           rng = rng,
           onUseItem = { bot, item -> activateItem(bot, item) },
         )
+        if (rng.nextFloat() < clampedDt * 0.9f) {
+          RareSkillProcessor.evaluateBotRareSkill(snake, rareHost, rng)
+        }
       }
 
       updateSnakePhysics(snake, clampedDt)
@@ -379,6 +415,7 @@ class GameEngine(
 
     // Update hazards (banana, fart cloud, black hole, dragon flame, chest, meteor)
     updateHazards(clampedDt)
+    RareSkillProcessor.updateRareObjects(rareHost, clampedDt)
 
     // Resolve food pickups & collisions
     resolveFoodPickups()
@@ -465,8 +502,22 @@ class GameEngine(
       }
     }
 
+    RareSkillProcessor.updateSnakeRareTimers(snake, dt)
+
     // Determine effective steering
     var desired = snake.targetAngle
+    if (snake.reverseControlTimer > 0f) {
+      desired = SnakeAiController.normalizeAngle(desired + PI.toFloat())
+    }
+    if (snake.fleeGasTimer > 0f) {
+      desired = atan2(snake.headY - snake.fleeGasY, snake.headX - snake.fleeGasX)
+    }
+    if (snake.saluteTimer > 0f) {
+      desired = atan2(snake.saluteTargetY - snake.headY, snake.saluteTargetX - snake.headX)
+    }
+    if (snake.danceTimer > 0f) {
+      desired = SnakeAiController.normalizeAngle(desired + sin(elapsedSec * 16f + snake.id) * 0.85f)
+    }
     if (snake.confuseTimer > 0f) {
       desired = SnakeAiController.normalizeAngle(desired + sin(elapsedSec * 7f + snake.id) * 0.95f)
     }
@@ -493,7 +544,12 @@ class GameEngine(
     if (snake.hasRocket()) speedMult *= 1.72f
     if (snake.hasRainbow()) speedMult *= 1.68f
     if (snake.activeCombo == ItemCombo.SUPER_DASH) speedMult *= 1.22f
+    if (snake.hasDuckRide()) speedMult *= 1.18f
+    if (snake.isFlyingCarpet()) speedMult *= 1.15f
+    if (snake.slowIceTimer > 0f) speedMult *= 0.50f
+    if (snake.saluteTimer > 0f) speedMult *= 0.25f
     if (snake.stunTimer > 0f) speedMult *= 0.45f
+    if (snake.freezeTimer > 0f) speedMult = 0f
 
     snake.speed = snake.baseSpeed * speedMult
 
@@ -532,6 +588,12 @@ class GameEngine(
         head.x = nextX * clamp
         head.y = nextY * clamp
         // Bounce inward gently
+        snake.angle = atan2(-head.y, -head.x)
+        snake.targetAngle = snake.angle
+      } else if (RareSkillProcessor.tryConsumeReviveCard(snake, rareHost)) {
+        val clamp = wallLimit / dist
+        head.x = nextX * clamp
+        head.y = nextY * clamp
         snake.angle = atan2(-head.y, -head.x)
         snake.targetAngle = snake.angle
       } else {
@@ -747,6 +809,7 @@ class GameEngine(
         if (dist <= pickupRadius) {
           var gain = f.denomination.value
           if (snake.hasCrownAura()) gain = (gain * 1.25f).toLong()
+          if (snake.hasDuckRide()) gain = (gain * 1.20f).toLong()
           if (snake.activeCombo == ItemCombo.MONEY_VACUUM) gain = (gain * 1.5f).toLong()
           snake.wallet += gain
           snake.score += f.denomination.points
@@ -850,6 +913,9 @@ class GameEngine(
 
     for ((victim, killer) in deaths) {
       if (victim.alive) {
+        if (RareSkillProcessor.tryConsumeReviveCard(victim, rareHost)) {
+          continue
+        }
         killSnake(victim, killer)
       }
     }
@@ -1080,6 +1146,9 @@ class GameEngine(
     return true
   }
 
+  fun activateRareSkill(snake: SnakeEntity): Boolean =
+    RareSkillProcessor.activateRareSkill(snake, rareHost, rng)
+
   private fun updateArenaEvents(dt: Float) {
     val current = activeEvent
     if (current != null) {
@@ -1254,6 +1323,8 @@ class GameEngine(
       replaySummary = replayFrames.toList(),
       killerSnapshot = killerSnakeSnapshot,
       doubleKoTriggered = doubleKoInfo != null,
+      rareSkillsUsed = player.rareSkillsUsedCount,
+      usedShameHelmet = player.showShameHelmetOnDeath && !player.alive,
     )
     matchResult = result
     return result
@@ -1353,6 +1424,14 @@ class GameEngine(
       arenaRadius = arenaRadius,
       difficultyLabel = difficultyDirector.label(),
       aiTierDistribution = tierSummary,
+      equippedRareSkill = player.rareSkillId,
+      rareSkillCooldown = player.rareCooldown,
+      rareSkillActiveSec = player.rareActiveTimer,
+      reviveCardArmed = player.reviveCardArmed,
+      reviveCardUsed = player.reviveCardUsed,
+      playerReversed = player.reverseControlTimer > 0f,
+      playerFrozen = player.freezeTimer > 0f,
+      playerDancing = player.danceTimer > 0f,
     )
   }
 }

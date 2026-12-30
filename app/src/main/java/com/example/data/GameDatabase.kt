@@ -10,6 +10,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "player_profile")
@@ -43,6 +45,30 @@ data class PlayerProfileEntity(
   val activeGhostCostumeId: String = "mist_white",
   val activeHitEffectId: String = "comic_stars",
   val activeVictoryPoseId: String = "champ_flex",
+  // Rare items & Mystery Chest stats
+  val activeRareSkillId: String = "",
+  val totalChestsOpened: Int = 0,
+  val totalRareSpent: Long = 0L,
+  val totalRareSkillsUsed: Int = 0,
+)
+
+@Entity(tableName = "owned_rare_items")
+data class OwnedRareItemEntity(
+  @PrimaryKey val itemId: String,
+  val unlocked: Boolean = true,
+  val purchaseCount: Int = 0,
+  val acquiredVia: String = "SHOP", // "SHOP", "CHEST", "SECRET"
+  val unlockedAtMs: Long = System.currentTimeMillis(),
+)
+
+@Entity(tableName = "chest_logs")
+data class ChestLogEntity(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0,
+  val rarityName: String,
+  val rewardTitle: String,
+  val isDuplicate: Boolean,
+  val coinRebate: Long,
+  val timestampMs: Long = System.currentTimeMillis(),
 )
 
 @Entity(tableName = "owned_items")
@@ -147,6 +173,24 @@ interface GameDao {
 
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun upsertDailyProgress(entry: DailyProgressEntity)
+
+  @Query("SELECT * FROM owned_rare_items")
+  fun observeOwnedRareItems(): Flow<List<OwnedRareItemEntity>>
+
+  @Query("SELECT * FROM owned_rare_items")
+  suspend fun getOwnedRareItems(): List<OwnedRareItemEntity>
+
+  @Query("SELECT * FROM owned_rare_items WHERE itemId = :itemId")
+  suspend fun getOwnedRareItem(itemId: String): OwnedRareItemEntity?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun upsertOwnedRareItem(item: OwnedRareItemEntity)
+
+  @Query("SELECT * FROM chest_logs ORDER BY timestampMs DESC LIMIT 20")
+  fun observeChestLogs(): Flow<List<ChestLogEntity>>
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun insertChestLog(entry: ChestLogEntity)
 }
 
 @Database(
@@ -157,14 +201,48 @@ interface GameDao {
     RivalRecordEntity::class,
     MatchHistoryEntity::class,
     DailyProgressEntity::class,
+    OwnedRareItemEntity::class,
+    ChestLogEntity::class,
   ],
-  version = 2,
+  version = 3,
   exportSchema = false,
 )
 abstract class GameDatabase : RoomDatabase() {
   abstract fun gameDao(): GameDao
 
   companion object {
+    val MIGRATION_2_3 = object : Migration(2, 3) {
+      override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE player_profile ADD COLUMN activeRareSkillId TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE player_profile ADD COLUMN totalChestsOpened INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE player_profile ADD COLUMN totalRareSpent INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE player_profile ADD COLUMN totalRareSkillsUsed INTEGER NOT NULL DEFAULT 0")
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS owned_rare_items (
+            itemId TEXT NOT NULL PRIMARY KEY,
+            unlocked INTEGER NOT NULL,
+            purchaseCount INTEGER NOT NULL,
+            acquiredVia TEXT NOT NULL,
+            unlockedAtMs INTEGER NOT NULL
+          )
+          """.trimIndent(),
+        )
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS chest_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+            rarityName TEXT NOT NULL,
+            rewardTitle TEXT NOT NULL,
+            isDuplicate INTEGER NOT NULL,
+            coinRebate INTEGER NOT NULL,
+            timestampMs INTEGER NOT NULL
+          )
+          """.trimIndent(),
+        )
+      }
+    }
+
     @Volatile
     private var INSTANCE: GameDatabase? = null
 
@@ -174,7 +252,8 @@ abstract class GameDatabase : RoomDatabase() {
           context.applicationContext,
           GameDatabase::class.java,
           "gendev_rupiah_snake.db",
-        ).fallbackToDestructiveMigration(true)
+        ).addMigrations(MIGRATION_2_3)
+          .fallbackToDestructiveMigration(true)
           .build().also { INSTANCE = it }
       }
     }

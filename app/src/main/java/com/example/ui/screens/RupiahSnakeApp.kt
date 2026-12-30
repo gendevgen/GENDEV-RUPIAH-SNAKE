@@ -42,6 +42,9 @@ fun RupiahSnakeApp(vm: GameViewModel = viewModel()) {
   val duelFrameTick by vm.duelFrameTick.collectAsStateWithLifecycle()
   val duelResult by vm.duelResult.collectAsStateWithLifecycle()
   val duelBonusCredited by vm.duelBonusCredited.collectAsStateWithLifecycle()
+  val ownedRareItems by vm.ownedRareItems.collectAsStateWithLifecycle()
+  val chestLogs by vm.chestLogs.collectAsStateWithLifecycle()
+  val lastChestOutcome by vm.lastChestOutcome.collectAsStateWithLifecycle()
 
   val snackbarHostState = remember { SnackbarHostState() }
   LaunchedEffect(Unit) {
@@ -102,6 +105,7 @@ fun RupiahSnakeApp(vm: GameViewModel = viewModel()) {
               onSteer = vm::setSteering,
               onBoost = vm::setBoost,
               onUseItem = vm::useItemSlot,
+              onUseRareSkill = vm::useRareSkill,
               onAcceptDuel = vm::acceptRevengeDuel,
               onSkipDuel = vm::skipRevengeDuel,
               onPauseToggle = vm::togglePause,
@@ -129,10 +133,17 @@ fun RupiahSnakeApp(vm: GameViewModel = viewModel()) {
             )
           }
         }
-        AppScreen.SHOP -> ShopScreen(
+        AppScreen.SHOP -> RareShopScreen(
           profile = profile,
-          ownedItems = ownedItems,
-          onBuy = vm::buyItem,
+          ownedArenaItems = ownedItems,
+          ownedRareItems = ownedRareItems,
+          chestLogs = chestLogs,
+          lastChestOutcome = lastChestOutcome,
+          onBuyArenaItem = vm::buyItem,
+          onBuyRareItem = vm::buyRareItem,
+          onEquipRareItem = vm::equipRareItem,
+          onOpenChest = vm::openMysteryChest,
+          onDismissChest = vm::dismissChestOutcome,
           onBack = { vm.navigateTo(AppScreen.MENU) },
         )
         AppScreen.INVENTORY -> InventoryScreen(
