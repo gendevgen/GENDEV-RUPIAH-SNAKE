@@ -1,0 +1,258 @@
+name: Android Release CI/CD
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths-ignore:
+      - 'VERSION'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  JAVA_VERSION: '21'
+  GRADLE_VERSION: '9.3.1'
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  ARTIFACT_PREFIX: GendevRupiahSnake
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Accept Android SDK licenses
+        run: |
+          mkdir -p "$ANDROID_HOME/licenses"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          cat > "$ANDROID_HOME/licenses/android-sdk-license" <<'EOF'
+          24333f8a63b6825ea9c5514f83c2829b004d1fee
+          d56f5187479451eabf01fb78af6dfcb131a6481e
+          84831b9409646a918e30573bab4c9c91346d8abd
+          EOF
+          echo "Using Android SDK at $ANDROID_HOME"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-read-only: false
+
+      - name: Bump version and compute unique tag
+        id: version
+        run: |
+          set -euo pipefail
+          if [ ! -f VERSION ]; then
+            echo "v1.0.0-build.001" > VERSION
+          fi
+          CURRENT=$(tr -d '[:space:]' < VERSION)
+          BASE=$(echo "$CURRENT" | sed -E 's/-build\.[0-9]+$//')
+          BUILD_NUM=$(echo "$CURRENT" | sed -nE 's/.*-build\.([0-9]+)$/\1/p')
+          if [ -z "$BUILD_NUM" ]; then
+            BUILD_NUM=0
+          fi
+          NEXT_NUM=$((10#$BUILD_NUM + 1))
+          FORMATTED_NUM=$(printf "%03d" "$NEXT_NUM")
+          NEW_TAG="${BASE}-build.${FORMATTED_NUM}"
+
+          while git rev-parse "$NEW_TAG" >/dev/null 2>&1; do
+            NEXT_NUM=$((NEXT_NUM + 1))
+            FORMATTED_NUM=$(printf "%03d" "$NEXT_NUM")
+            NEW_TAG="${BASE}-build.${FORMATTED_NUM}"
+          done
+
+          echo "$NEW_TAG" > VERSION
+          echo "prev_version=$CURRENT" >> "$GITHUB_OUTPUT"
+          echo "new_version=$NEW_TAG" >> "$GITHUB_OUTPUT"
+          echo "build_number=$NEXT_NUM" >> "$GITHUB_OUTPUT"
+          echo "Computed release version: $NEW_TAG (previous: $CURRENT)"
+
+      - name: Prepare signing keystores
+        id: signing
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_FILE="${GITHUB_WORKSPACE}/my-upload-key.jks"
+          DEBUG_KEYSTORE="${GITHUB_WORKSPACE}/debug.keystore"
+
+          if [ -n "${SIGNING_KEYSTORE_BASE64}" ] && [ -n "${SIGNING_STORE_PASSWORD}" ] && [ -n "${SIGNING_KEY_PASSWORD}" ]; then
+            echo "Decoding production upload keystore from GitHub Secrets..."
+            echo "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$SIGNING_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$SIGNING_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "is_fallback=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Signing secrets missing. Generating ephemeral fallback my-upload-key.jks (NOT for production identity)."
+            FALLBACK_PASS="androidfallback123"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -alias upload \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$FALLBACK_PASS" \
+              -keypass "$FALLBACK_PASS" \
+              -dname "CN=Gendev Fallback, OU=CI, O=Gendev, L=Jakarta, S=JK, C=ID"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$FALLBACK_PASS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$FALLBACK_PASS" >> "$GITHUB_ENV"
+            echo "is_fallback=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ ! -f "$DEBUG_KEYSTORE" ]; then
+            echo "Generating debug.keystore..."
+            keytool -genkeypair -v \
+              -keystore "$DEBUG_KEYSTORE" \
+              -alias androiddebugkey \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass android \
+              -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Run unit & Robolectric tests
+        run: gradle :app:testDebugUnitTest --no-daemon
+
+      - name: Build Debug APK and Release APK
+        run: gradle :app:assembleDebug :app:assembleRelease --no-daemon
+
+      - name: Package APKs and generate SHA-256 checksums
+        id: package
+        run: |
+          set -euo pipefail
+          VER="${{ steps.version.outputs.new_version }}"
+          OUT_DIR="release-artifacts"
+          mkdir -p "$OUT_DIR"
+
+          DEBUG_SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          RELEASE_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+
+          if [ -z "$DEBUG_SRC" ] || [ ! -f "$DEBUG_SRC" ]; then
+            echo "ERROR: Debug APK not found!" >&2
+            exit 1
+          fi
+          if [ -z "$RELEASE_SRC" ] || [ ! -f "$RELEASE_SRC" ]; then
+            echo "ERROR: Release APK not found!" >&2
+            exit 1
+          fi
+
+          DEBUG_NAME="${ARTIFACT_PREFIX}-${VER}-debug.apk"
+          RELEASE_NAME="${ARTIFACT_PREFIX}-${VER}-release.apk"
+
+          cp "$DEBUG_SRC" "$OUT_DIR/$DEBUG_NAME"
+          cp "$RELEASE_SRC" "$OUT_DIR/$RELEASE_NAME"
+
+          (cd "$OUT_DIR" && sha256sum "$DEBUG_NAME" > "${DEBUG_NAME}.sha256")
+          (cd "$OUT_DIR" && sha256sum "$RELEASE_NAME" > "${RELEASE_NAME}.sha256")
+          (cd "$OUT_DIR" && sha256sum "$DEBUG_NAME" "$RELEASE_NAME" > "SHA256SUMS-${VER}.txt")
+
+          echo "debug_apk=$OUT_DIR/$DEBUG_NAME" >> "$GITHUB_OUTPUT"
+          echo "release_apk=$OUT_DIR/$RELEASE_NAME" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT_DIR"
+          cat "$OUT_DIR/SHA256SUMS-${VER}.txt"
+
+      - name: Upload APKs and checksums as workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_PREFIX }}-${{ steps.version.outputs.new_version }}
+          path: release-artifacts/*
+          if-no-files-found: error
+
+      - name: Commit bumped VERSION and push unique Git tag
+        id: tag
+        run: |
+          set -euo pipefail
+          NEW_TAG="${{ steps.version.outputs.new_version }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add VERSION
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): bump version to ${NEW_TAG} [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}" || echo "::warning::Could not push VERSION commit to ${GITHUB_REF_NAME}"
+          fi
+
+          if git rev-parse "$NEW_TAG" >/dev/null 2>&1; then
+            echo "::warning::Tag ${NEW_TAG} already exists, skipping tag push"
+          else
+            git tag -a "$NEW_TAG" -m "Release ${NEW_TAG}"
+            git push origin "$NEW_TAG" || {
+              echo "::warning::Failed to push tag ${NEW_TAG} directly"
+              exit 1
+            }
+          fi
+
+      - name: Generate Release Notes
+        run: |
+          set -euo pipefail
+          PREV="${{ steps.version.outputs.prev_version }}"
+          VER="${{ steps.version.outputs.new_version }}"
+          NUM="${{ steps.version.outputs.build_number }}"
+          FALLBACK="${{ steps.signing.outputs.is_fallback }}"
+          {
+            echo "## GENDEV RUPIAH SNAKE — ${VER}"
+            echo ""
+            echo "- **Version**: \`${VER}\`"
+            echo "- **Previous Version**: \`${PREV}\`"
+            echo "- **Build Number**: \`#${NUM}\`"
+            echo "- **Branch**: \`${GITHUB_REF_NAME}\`"
+            echo "- **Commit**: \`${GITHUB_SHA}\`"
+            if [ "$FALLBACK" = "true" ]; then
+              echo "- **Signing**: Fallback CI keystore (configure \`SIGNING_KEYSTORE_BASE64\`, \`SIGNING_STORE_PASSWORD\`, \`SIGNING_KEY_PASSWORD\` secrets for production signing)"
+            else
+              echo "- **Signing**: Signed with configured production upload keystore"
+            fi
+            echo ""
+            echo "### Artifacts"
+            echo "- \`${ARTIFACT_PREFIX}-${VER}-release.apk\` (+ \`.sha256\`)"
+            echo "- \`${ARTIFACT_PREFIX}-${VER}-debug.apk\` (+ \`.sha256\`)"
+            echo "- \`SHA256SUMS-${VER}.txt\`"
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            cat "release-artifacts/SHA256SUMS-${VER}.txt"
+            echo '```'
+            echo ""
+            echo "### Recent Changes"
+            git log -n 10 --pretty=format:"- %s (%h)"
+            echo ""
+          } > release-notes.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.new_version }}
+          name: "Rupiah Snake ${{ steps.version.outputs.new_version }}"
+          body_path: release-notes.md
+          draft: false
+          prerelease: false
+          files: |
+            release-artifacts/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
